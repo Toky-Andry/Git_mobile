@@ -8,6 +8,7 @@ export type Repo = {
   mode: CommitMode;
   lastStatus?: string;
   lastPushAt?: string;
+  lastUrl?: string;
 };
 
 export type PushResult = {

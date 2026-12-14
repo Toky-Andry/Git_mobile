@@ -1,9 +1,10 @@
 import * as Clipboard from 'expo-clipboard';
 import { StatusBar as ExpoStatusBar } from 'expo-status-bar';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -16,7 +17,15 @@ import {
   View,
 } from 'react-native';
 
-import { getRepoInfo, parseRepoUrl, pushCommit, verifyToken } from './src/github';
+import {
+  getRepoInfo,
+  listRepos,
+  parseRepoUrl,
+  pushCommit,
+  verifyToken,
+  type RepoOption,
+} from './src/github';
+import { requestUnlock } from './src/lock';
 import {
   clearToken,
   DEFAULT_MESSAGE,
@@ -30,6 +39,68 @@ import {
 import { colors } from './src/theme';
 import type { CommitMode, Repo } from './src/types';
 
+/** Petite marque : deux points verts reliés, comme un graphe de commits. */
+function Mark({ size = 44 }: { size?: number }) {
+  const dot = size * 0.24;
+  return (
+    <View
+      style={[
+        styles.mark,
+        { width: size, height: size, borderRadius: size * 0.3 },
+      ]}
+    >
+      <View
+        style={{
+          width: dot,
+          height: dot,
+          borderRadius: dot / 2,
+          backgroundColor: colors.green,
+        }}
+      />
+      <View style={{ width: 3, height: size * 0.16, backgroundColor: colors.green }} />
+      <View
+        style={{
+          width: dot * 1.4,
+          height: dot * 1.4,
+          borderRadius: dot,
+          backgroundColor: colors.green,
+        }}
+      />
+    </View>
+  );
+}
+
+function LockScreen({
+  error,
+  busy,
+  onUnlock,
+}: {
+  error: string | null;
+  busy: boolean;
+  onUnlock: () => void;
+}) {
+  return (
+    <View style={styles.lockRoot}>
+      <Mark size={64} />
+      <Text style={styles.lockTitle}>GitMobile</Text>
+      <Text style={styles.lockText}>
+        {error ?? 'Deverrouille avec le code ou l empreinte du telephone.'}
+      </Text>
+      <Pressable
+        style={[styles.button, styles.buttonCommit, styles.lockButton]}
+        onPress={onUnlock}
+        disabled={busy}
+      >
+        {busy ? (
+          <ActivityIndicator color="#06210d" size="small" />
+        ) : (
+          <Text style={styles.buttonCommitText}>Deverrouiller</Text>
+        )}
+      </Pressable>
+    </View>
+  );
+}
+
 export default function App() {
   const [token, setToken] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState('');
@@ -40,8 +111,51 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
-  const [urlInput, setUrlInput] = useState('');
   const [modeInput, setModeInput] = useState<CommitMode>('empty');
+  const [options, setOptions] = useState<RepoOption[] | null>(null);
+  const [optionsError, setOptionsError] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [urlMode, setUrlMode] = useState(false);
+  const [urlInput, setUrlInput] = useState('');
+
+  const [locked, setLocked] = useState(true);
+  const [lockError, setLockError] = useState<string | null>(null);
+  const [lockBusy, setLockBusy] = useState(false);
+  const leftAt = useRef<number | null>(null);
+
+  const unlock = useCallback(async () => {
+    setLockBusy(true);
+    const ok = await requestUnlock();
+    setLockBusy(false);
+    if (ok) {
+      setLocked(false);
+      setLockError(null);
+    } else {
+      setLockError('Verrouille. Touche le bouton pour reessayer.');
+    }
+  }, []);
+
+  useEffect(() => {
+    void unlock();
+  }, [unlock]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'background') {
+        leftAt.current = Date.now();
+        return;
+      }
+      if (state === 'active') {
+        const away = leftAt.current ? Date.now() - leftAt.current : 0;
+        leftAt.current = null;
+        if (away > 20000 && !locked) {
+          setLocked(true);
+          void unlock();
+        }
+      }
+    });
+    return () => sub.remove();
+  }, [locked, unlock]);
 
   useEffect(() => {
     (async () => {
@@ -70,6 +184,22 @@ export default function App() {
     await saveRepos(next);
   }, []);
 
+  const loadOptions = useCallback(
+    async (value: string) => {
+      setOptions(null);
+      setOptionsError(null);
+      try {
+        setOptions(await listRepos(value));
+      } catch (error) {
+        setOptions([]);
+        setOptionsError(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    },
+    [],
+  );
+
   const onSaveToken = useCallback(async () => {
     const value = tokenInput.trim();
     if (!value) return;
@@ -93,9 +223,45 @@ export default function App() {
     setToken(null);
     setTokenInput('');
     setLogin(null);
+    setOptions(null);
   }, []);
 
-  const onAddRepo = useCallback(async () => {
+  const openAdd = useCallback(() => {
+    setAddOpen(true);
+    setSearch('');
+    setUrlMode(false);
+    setUrlInput('');
+    if (token) void loadOptions(token);
+    else setOptionsError('Ajoute d abord un token GitHub.');
+  }, [token, loadOptions]);
+
+  const addOption = useCallback(
+    async (option: RepoOption) => {
+      if (
+        repos.some(
+          (r) =>
+            `${r.owner}/${r.repo}`.toLowerCase() === option.fullName.toLowerCase(),
+        )
+      ) {
+        Alert.alert('Deja ajoute', 'Ce repo est deja dans la liste.');
+        return;
+      }
+      await persist([
+        ...repos,
+        {
+          id: `${Date.now()}`,
+          owner: option.owner,
+          repo: option.name,
+          branch: option.branch,
+          mode: modeInput,
+        },
+      ]);
+      setAddOpen(false);
+    },
+    [repos, modeInput, persist],
+  );
+
+  const onAddByUrl = useCallback(async () => {
     if (!token) {
       Alert.alert('Token manquant', 'Ajoute un token GitHub avant un repo.');
       return;
@@ -105,33 +271,23 @@ export default function App() {
       Alert.alert('URL invalide', 'Exemple : https://github.com/utilisateur/repo');
       return;
     }
-    if (repos.some((r) => r.owner === parsed.owner && r.repo === parsed.repo)) {
-      Alert.alert('Deja ajoute', 'Ce repo est deja dans la liste.');
-      return;
-    }
     setBusy(true);
     try {
       const info = await getRepoInfo(token, parsed.owner, parsed.repo);
-      const next: Repo[] = [
-        ...repos,
-        {
-          id: `${Date.now()}`,
-          owner: parsed.owner,
-          repo: info.full_name.split('/')[1] ?? parsed.repo,
-          branch: info.default_branch,
-          mode: modeInput,
-        },
-      ];
-      await persist(next);
-      setAddOpen(false);
-      setUrlInput('');
+      await addOption({
+        owner: parsed.owner,
+        name: info.full_name.split('/')[1] ?? parsed.repo,
+        fullName: info.full_name,
+        branch: info.default_branch,
+        isPrivate: info.private,
+      });
     } catch (error) {
       const text = error instanceof Error ? error.message : String(error);
       Alert.alert('Repo non ajoute', text);
     } finally {
       setBusy(false);
     }
-  }, [token, urlInput, repos, modeInput, persist]);
+  }, [token, urlInput, addOption]);
 
   const onPush = useCallback(
     async (repo: Repo) => {
@@ -149,6 +305,7 @@ export default function App() {
               ...r,
               lastStatus: `${result.ok ? 'OK' : 'Erreur'} - ${result.message}`,
               lastPushAt: stamp,
+              lastUrl: result.commitUrl,
             }
           : r,
       );
@@ -192,6 +349,15 @@ export default function App() {
     Alert.alert('Copie', 'Lien du commit copie.');
   }, []);
 
+  if (locked) {
+    return (
+      <View style={styles.root}>
+        <ExpoStatusBar style="light" />
+        <LockScreen error={lockError} busy={lockBusy} onUnlock={unlock} />
+      </View>
+    );
+  }
+
   if (!ready) {
     return (
       <View style={styles.loader}>
@@ -199,6 +365,11 @@ export default function App() {
       </View>
     );
   }
+
+  const query = search.trim().toLowerCase();
+  const filtered = (options ?? []).filter((o) =>
+    o.fullName.toLowerCase().includes(query),
+  );
 
   return (
     <View style={styles.root}>
@@ -208,13 +379,30 @@ export default function App() {
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
         <ScrollView contentContainerStyle={styles.content}>
-          <Text style={styles.title}>GitMobile</Text>
-          <Text style={styles.subtitle}>
-            Un bouton, un commit, un point vert sur GitHub.
-          </Text>
+          <View style={styles.header}>
+            <Mark />
+            <View style={styles.headerText}>
+              <Text style={styles.title}>GitMobile</Text>
+              <Text style={styles.subtitle}>Un bouton, un point vert.</Text>
+            </View>
+          </View>
 
           <View style={styles.card}>
-            <Text style={styles.label}>Token GitHub</Text>
+            <View style={styles.cardHead}>
+              <Text style={styles.label}>Token GitHub</Text>
+              <View
+                style={[
+                  styles.badge,
+                  login ? styles.badgeOk : styles.badgeOff,
+                ]}
+              >
+                <Text
+                  style={login ? styles.badgeOkText : styles.badgeOffText}
+                >
+                  {login ? `@${login}` : 'hors ligne'}
+                </Text>
+              </View>
+            </View>
             <TextInput
               style={styles.input}
               value={tokenInput}
@@ -225,9 +413,6 @@ export default function App() {
               autoCorrect={false}
               secureTextEntry
             />
-            <Text style={styles.hint}>
-              {login ? `Connecte : ${login}` : 'Aucun compte connecte'}
-            </Text>
             <View style={styles.row}>
               <Pressable
                 style={[styles.button, styles.buttonPrimary]}
@@ -258,57 +443,61 @@ export default function App() {
 
           <View style={styles.sectionHeader}>
             <Text style={styles.sectionTitle}>Repos ({repos.length})</Text>
-            <Pressable style={styles.addButton} onPress={() => setAddOpen(true)}>
+            <Pressable style={styles.addButton} onPress={openAdd}>
               <Text style={styles.addButtonText}>+ Ajouter</Text>
             </Pressable>
           </View>
 
           {repos.length === 0 ? (
-            <Text style={styles.empty}>
-              Aucun repo. Ajoute une URL GitHub pour commencer.
-            </Text>
+            <View style={styles.emptyBox}>
+              <Text style={styles.emptyTitle}>Aucun repo</Text>
+              <Text style={styles.empty}>
+                Touche « + Ajouter » et choisis un repo dans la liste.
+              </Text>
+            </View>
           ) : null}
 
           {repos.map((repo) => (
             <View key={repo.id} style={styles.repoCard}>
               <View style={styles.repoHead}>
-                <Text style={styles.repoName}>
+                <Text style={styles.repoName} numberOfLines={1}>
                   {repo.owner}/{repo.repo}
                 </Text>
                 <Pressable onPress={() => onRemove(repo)} hitSlop={10}>
                   <Text style={styles.remove}>Retirer</Text>
                 </Pressable>
               </View>
-              <Text style={styles.repoMeta}>
-                branche {repo.branch} - mode{' '}
-                {repo.mode === 'empty' ? 'commit vide' : 'ligne dans log.md'}
-              </Text>
-
-              <View style={styles.row}>
+              <View style={styles.chipsRow}>
+                <View style={styles.metaChip}>
+                  <Text style={styles.metaChipText}>{repo.branch}</Text>
+                </View>
                 <Pressable
-                  style={[styles.button, styles.buttonCommit]}
-                  onPress={() => onPush(repo)}
-                  disabled={pendingId !== null}
-                >
-                  {pendingId === repo.id ? (
-                    <ActivityIndicator color="#06210d" size="small" />
-                  ) : (
-                    <Text style={styles.buttonCommitText}>Commit & Push</Text>
-                  )}
-                </Pressable>
-                <Pressable
-                  style={styles.button}
+                  style={[styles.metaChip, styles.metaChipActive]}
                   onPress={() => onToggleMode(repo)}
+                  hitSlop={6}
                 >
-                  <Text style={styles.buttonTextMuted}>Changer le mode</Text>
+                  <Text style={styles.metaChipText}>
+                    {repo.mode === 'empty' ? 'commit vide' : 'ligne log.md'}
+                  </Text>
                 </Pressable>
               </View>
+
+              <Pressable
+                style={[styles.button, styles.buttonCommit]}
+                onPress={() => onPush(repo)}
+                disabled={pendingId !== null}
+              >
+                {pendingId === repo.id ? (
+                  <ActivityIndicator color="#06210d" size="small" />
+                ) : (
+                  <Text style={styles.buttonCommitText}>Commit & Push</Text>
+                )}
+              </Pressable>
 
               {repo.lastStatus ? (
                 <Pressable
                   onPress={() =>
-                    repo.lastStatus?.includes('https://') &&
-                    onCopy(`https://github.com/${repo.owner}/${repo.repo}`)
+                    repo.lastUrl ? onCopy(repo.lastUrl) : undefined
                   }
                 >
                   <Text
@@ -319,8 +508,7 @@ export default function App() {
                         : styles.statusError,
                     ]}
                   >
-                    {repo.lastStatus}
-                    {repo.lastPushAt ? ` - ${repo.lastPushAt}` : ''}
+                    {repo.lastStatus} · {repo.lastPushAt}
                   </Text>
                 </Pressable>
               ) : null}
@@ -332,50 +520,105 @@ export default function App() {
       <Modal visible={addOpen} animationType="slide" transparent>
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
-            <Text style={styles.sectionTitle}>Ajouter un repo</Text>
-            <Text style={styles.label}>URL du repo</Text>
-            <TextInput
-              style={styles.input}
-              value={urlInput}
-              onChangeText={setUrlInput}
-              placeholder="https://github.com/utilisateur/repo"
-              placeholderTextColor={colors.muted}
-              autoCapitalize="none"
-              autoCorrect={false}
-            />
+            <View style={styles.modalHead}>
+              <Text style={styles.sectionTitle}>Ajouter un repo</Text>
+              <Pressable onPress={() => setAddOpen(false)} hitSlop={10}>
+                <Text style={styles.remove}>Fermer</Text>
+              </Pressable>
+            </View>
+
             <Text style={styles.label}>Type de commit</Text>
             <View style={styles.row}>
               <Pressable
-                style={[
-                  styles.chip,
-                  modeInput === 'empty' ? styles.chipActive : null,
-                ]}
+                style={[styles.chip, modeInput === 'empty' ? styles.chipActive : null]}
                 onPress={() => setModeInput('empty')}
               >
                 <Text style={styles.chipText}>Commit vide</Text>
               </Pressable>
               <Pressable
-                style={[
-                  styles.chip,
-                  modeInput === 'log' ? styles.chipActive : null,
-                ]}
+                style={[styles.chip, modeInput === 'log' ? styles.chipActive : null]}
                 onPress={() => setModeInput('log')}
               >
                 <Text style={styles.chipText}>Ligne dans log.md</Text>
               </Pressable>
             </View>
-            <View style={styles.row}>
-              <Pressable
-                style={[styles.button, styles.buttonPrimary]}
-                onPress={onAddRepo}
-                disabled={busy}
-              >
-                <Text style={styles.buttonText}>Ajouter</Text>
-              </Pressable>
-              <Pressable style={styles.button} onPress={() => setAddOpen(false)}>
-                <Text style={styles.buttonTextMuted}>Annuler</Text>
-              </Pressable>
-            </View>
+
+            {urlMode ? (
+              <View style={{ marginTop: 8 }}>
+                <Text style={styles.label}>URL du repo</Text>
+                <TextInput
+                  style={styles.input}
+                  value={urlInput}
+                  onChangeText={setUrlInput}
+                  placeholder="https://github.com/utilisateur/repo"
+                  placeholderTextColor={colors.muted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <View style={styles.row}>
+                  <Pressable
+                    style={[styles.button, styles.buttonPrimary]}
+                    onPress={onAddByUrl}
+                    disabled={busy}
+                  >
+                    <Text style={styles.buttonText}>Ajouter</Text>
+                  </Pressable>
+                  <Pressable style={styles.button} onPress={() => setUrlMode(false)}>
+                    <Text style={styles.buttonTextMuted}>Liste</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : (
+              <>
+                <TextInput
+                  style={[styles.input, { marginTop: 8 }]}
+                  value={search}
+                  onChangeText={setSearch}
+                  placeholder="Chercher un repo..."
+                  placeholderTextColor={colors.muted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <ScrollView style={styles.options} keyboardShouldPersistTaps="handled">
+                  {options === null ? (
+                    <ActivityIndicator color={colors.green} style={{ margin: 12 }} />
+                  ) : null}
+                  {optionsError ? (
+                    <Text style={styles.statusError}>{optionsError}</Text>
+                  ) : null}
+                  {options !== null && !optionsError && filtered.length === 0 ? (
+                    <Text style={styles.empty}>Aucun repo trouve.</Text>
+                  ) : null}
+                  {filtered.map((option) => {
+                    const added = repos.some(
+                      (r) =>
+                        `${r.owner}/${r.repo}`.toLowerCase() ===
+                        option.fullName.toLowerCase(),
+                    );
+                    return (
+                      <Pressable
+                        key={option.fullName}
+                        style={[styles.option, added ? styles.optionAdded : null]}
+                        onPress={() => addOption(option)}
+                        disabled={added}
+                      >
+                        <Text style={styles.optionName} numberOfLines={1}>
+                          {option.fullName}
+                        </Text>
+                        <Text style={styles.optionMeta}>
+                          {added
+                            ? 'deja ajoute'
+                            : `${option.isPrivate ? 'prive' : 'public'} · ${option.branch}`}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+                <Pressable onPress={() => setUrlMode(true)} style={{ marginTop: 8 }}>
+                  <Text style={styles.link}>Ajouter par URL</Text>
+                </Pressable>
+              </>
+            )}
           </View>
         </View>
       </Modal>
@@ -394,36 +637,51 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  mark: {
+    backgroundColor: colors.card,
+    borderColor: colors.border,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+  },
+  header: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 18 },
+  headerText: { flexShrink: 1 },
   content: { padding: 16, paddingTop: topInset, paddingBottom: 40 },
-  title: { color: colors.text, fontSize: 26, fontWeight: '700' },
-  subtitle: { color: colors.muted, marginTop: 4, marginBottom: 16 },
+  title: { color: colors.text, fontSize: 24, fontWeight: '700', letterSpacing: -0.3 },
+  subtitle: { color: colors.muted, fontSize: 13, marginTop: 2 },
   card: {
     backgroundColor: colors.card,
     borderColor: colors.border,
     borderWidth: 1,
-    borderRadius: 12,
-    padding: 14,
+    borderRadius: 14,
+    padding: 16,
     marginBottom: 12,
   },
+  cardHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  badge: { borderRadius: 20, paddingHorizontal: 8, paddingVertical: 3, borderWidth: 1 },
+  badgeOk: { borderColor: colors.green, backgroundColor: colors.greenDark },
+  badgeOff: { borderColor: colors.border },
+  badgeOkText: { color: '#d7ffe2', fontSize: 11, fontWeight: '600' },
+  badgeOffText: { color: colors.muted, fontSize: 11, fontWeight: '600' },
   label: { color: colors.text, fontSize: 13, fontWeight: '600', marginBottom: 6 },
-  hint: { color: colors.muted, fontSize: 12, marginTop: 6 },
   input: {
     backgroundColor: colors.bg,
     borderColor: colors.border,
     borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     color: colors.text,
   },
   row: { flexDirection: 'row', gap: 8, marginTop: 10, flexWrap: 'wrap' },
   button: {
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: 8,
-    paddingHorizontal: 12,
+    borderRadius: 10,
+    paddingHorizontal: 14,
     paddingVertical: 10,
-    minHeight: 42,
+    minHeight: 44,
     justifyContent: 'center',
   },
   buttonPrimary: { backgroundColor: colors.accent, borderColor: colors.accent },
@@ -434,24 +692,43 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     marginTop: 8,
-    marginBottom: 8,
+    marginBottom: 10,
   },
   sectionTitle: { color: colors.text, fontSize: 16, fontWeight: '700' },
   addButton: {
     borderWidth: 1,
     borderColor: colors.green,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
   },
   addButtonText: { color: colors.green, fontWeight: '600' },
-  empty: { color: colors.muted, marginBottom: 12 },
+  empty: { color: colors.muted, fontSize: 13 },
+  emptyBox: {
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderRadius: 14,
+    padding: 16,
+    gap: 4,
+  },
+  emptyTitle: { color: colors.text, fontSize: 14, fontWeight: '600' },
+  chipsRow: { flexDirection: 'row', gap: 6, marginTop: 8 },
+  metaChip: {
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: 20,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  metaChipActive: { borderColor: colors.green, backgroundColor: colors.greenDark },
+  metaChipText: { color: colors.text, fontSize: 11, fontWeight: '600' },
   repoCard: {
     backgroundColor: colors.card,
     borderColor: colors.border,
     borderWidth: 1,
-    borderRadius: 12,
-    padding: 14,
+    borderRadius: 14,
+    padding: 16,
     marginBottom: 10,
   },
   repoHead: {
@@ -466,16 +743,18 @@ const styles = StyleSheet.create({
   buttonCommit: {
     backgroundColor: colors.green,
     borderColor: colors.green,
-    minWidth: 130,
     alignItems: 'center',
+    marginTop: 12,
+    minHeight: 50,
+    borderRadius: 12,
   },
   buttonCommitText: { color: '#06210d', fontWeight: '700' },
-  status: { fontSize: 12, marginTop: 8 },
+  status: { fontSize: 12, marginTop: 10 },
   statusOk: { color: colors.green },
-  statusError: { color: colors.red },
+  statusError: { color: colors.red, fontSize: 12 },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.6)',
+    backgroundColor: 'rgba(0,0,0,0.65)',
     justifyContent: 'center',
     padding: 16,
   },
@@ -483,10 +762,28 @@ const styles = StyleSheet.create({
     backgroundColor: colors.card,
     borderColor: colors.border,
     borderWidth: 1,
-    borderRadius: 12,
+    borderRadius: 16,
     padding: 16,
-    gap: 4,
   },
+  modalHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  options: { maxHeight: 280, marginTop: 8 },
+  option: {
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 8,
+  },
+  optionAdded: { opacity: 0.45 },
+  optionName: { color: colors.text, fontSize: 14, fontWeight: '600' },
+  optionMeta: { color: colors.muted, fontSize: 12, marginTop: 2 },
+  link: { color: colors.accent, fontSize: 13, fontWeight: '600' },
   chip: {
     borderWidth: 1,
     borderColor: colors.border,
@@ -496,4 +793,14 @@ const styles = StyleSheet.create({
   },
   chipActive: { borderColor: colors.green, backgroundColor: colors.greenDark },
   chipText: { color: colors.text, fontSize: 13 },
+  lockRoot: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 32,
+    gap: 12,
+  },
+  lockTitle: { color: colors.text, fontSize: 22, fontWeight: '700' },
+  lockText: { color: colors.muted, fontSize: 13, textAlign: 'center' },
+  lockButton: { marginTop: 8, minWidth: 180 },
 });

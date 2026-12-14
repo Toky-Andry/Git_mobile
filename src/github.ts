@@ -96,6 +96,38 @@ export async function getRepoInfo(
   return data;
 }
 
+export type RepoOption = {
+  owner: string;
+  name: string;
+  fullName: string;
+  branch: string;
+  isPrivate: boolean;
+};
+
+type RawRepo = {
+  name: string;
+  full_name: string;
+  default_branch: string;
+  private: boolean;
+  owner: { login: string };
+};
+
+/** Repos auxquels le token a acces (les 100 plus recemment modifies). */
+export async function listRepos(token: string): Promise<RepoOption[]> {
+  const data = await gh<RawRepo[]>(
+    token,
+    '/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member',
+  );
+  if (!data) return [];
+  return data.map((r) => ({
+    owner: r.owner.login,
+    name: r.name,
+    fullName: r.full_name,
+    branch: r.default_branch,
+    isPrivate: r.private,
+  }));
+}
+
 export async function verifyToken(token: string): Promise<string> {
   const data = await gh<{ login: string }>(token, '/user');
   if (!data) throw new GithubError('token refuse', 401);
