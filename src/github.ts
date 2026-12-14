@@ -13,25 +13,58 @@ export class GithubError extends Error {
   }
 }
 
-function headers(token: string): Record<string, string> {
-  return {
+function headers(token: string, nocache = false): Record<string, string> {
+  const base: Record<string, string> = {
     Authorization: `Bearer ${token}`,
     Accept: 'application/vnd.github+json',
     'Content-Type': 'application/json',
     'X-GitHub-Api-Version': '2022-11-28',
   };
+  if (nocache) {
+    base['Cache-Control'] = 'no-cache';
+    base.Pragma = 'no-cache';
+  }
+  return base;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** La branche a bouge entre la lecture et l ecriture : il faut relire et refaire. */
+function isStaleRef(error: unknown): boolean {
+  if (!(error instanceof GithubError)) return false;
+  if (error.status !== 409 && error.status !== 422) return false;
+  return /fast forward|does not match|not a commit|Update is not/i.test(
+    error.message,
+  );
 }
 
 async function gh<T>(
   token: string,
   path: string,
-  init: { method?: string; body?: unknown } = {},
+  init: { method?: string; body?: unknown; nocache?: boolean } = {},
 ): Promise<T | null> {
-  const res = await fetch(`${API}${path}`, {
-    method: init.method ?? 'GET',
-    headers: headers(token),
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+  let res: Response;
+  try {
+    res = await fetch(`${API}${path}`, {
+      method: init.method ?? 'GET',
+      headers: headers(token, init.nocache),
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      signal: controller.signal,
+    });
+  } catch {
+    throw new GithubError(
+      controller.signal.aborted
+        ? 'pas de reponse apres 25 s'
+        : 'reseau indisponible',
+      0,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 
   if (res.status === 404) return null;
 
@@ -134,7 +167,10 @@ export async function verifyToken(token: string): Promise<string> {
   return data.login;
 }
 
-/** Commit sans changement de fichier : le tree reste celui du parent. */
+/**
+ * Commit sans changement de fichier : le tree reste celui du parent.
+ * A chaque essai on relit la branche sans cache, puis on deplace la branche.
+ */
 async function emptyCommit(
   token: string,
   owner: string,
@@ -142,35 +178,46 @@ async function emptyCommit(
   branch: string,
   message: string,
 ): Promise<string> {
-  const ref = await gh<{ object: { sha: string } }>(
-    token,
-    `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`,
-  );
-  if (!ref) throw new GithubError(`branche ${branch} introuvable`, 404);
+  const refPath = `/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`;
+  const refsPath = `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`;
 
-  const head = ref.object.sha;
-  const parent = await gh<{ tree: { sha: string } }>(
-    token,
-    `/repos/${owner}/${repo}/git/commits/${head}`,
-  );
-  if (!parent) throw new GithubError(`commit ${head} introuvable`, 404);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const ref = await gh<{ object: { sha: string } }>(token, refPath, {
+      nocache: true,
+    });
+    if (!ref) throw new GithubError(`branche ${branch} introuvable`, 404);
 
-  const created = await gh<{ sha: string }>(
-    token,
-    `/repos/${owner}/${repo}/git/commits`,
-    {
-      method: 'POST',
-      body: { message, tree: parent.tree.sha, parents: [head] },
-    },
-  );
-  if (!created) throw new GithubError('commit non cree', 500);
+    const head = ref.object.sha;
+    const parent = await gh<{ tree: { sha: string } }>(
+      token,
+      `/repos/${owner}/${repo}/git/commits/${head}`,
+      { nocache: true },
+    );
+    if (!parent) throw new GithubError(`commit ${head} introuvable`, 404);
 
-  await gh(token, `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, {
-    method: 'PATCH',
-    body: { sha: created.sha, force: false },
-  });
+    const created = await gh<{ sha: string }>(
+      token,
+      `/repos/${owner}/${repo}/git/commits`,
+      {
+        method: 'POST',
+        body: { message, tree: parent.tree.sha, parents: [head] },
+      },
+    );
+    if (!created) throw new GithubError('commit non cree', 500);
 
-  return created.sha;
+    try {
+      await gh(token, refsPath, {
+        method: 'PATCH',
+        body: { sha: created.sha, force: false },
+      });
+      return created.sha;
+    } catch (error) {
+      if (!isStaleRef(error)) throw error;
+      await sleep(400 * (attempt + 1));
+    }
+  }
+
+  throw new GithubError('le repo a change pendant l envoi, reessaie', 409);
 }
 
 /** Ajoute une ligne de date dans log.md : le commit a un vrai diff. */
@@ -181,27 +228,37 @@ async function logCommit(
   branch: string,
   message: string,
 ): Promise<string> {
-  const existing = await gh<{ sha: string; content: string }>(
-    token,
-    `/repos/${owner}/${repo}/contents/${LOG_FILE}?ref=${encodeURIComponent(branch)}`,
-  );
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const existing = await gh<{ sha: string; content: string }>(
+      token,
+      `/repos/${owner}/${repo}/contents/${LOG_FILE}?ref=${encodeURIComponent(branch)}`,
+      { nocache: true },
+    );
 
-  const previous = existing ? base64ToUtf8(existing.content) : '# Journal\n\n';
-  const line = `- ${new Date().toISOString().slice(0, 10)} — ${message}\n`;
-  const body: Record<string, unknown> = {
-    message,
-    content: utf8ToBase64(previous + line),
-    branch,
-  };
-  if (existing) body.sha = existing.sha;
+    const previous = existing ? base64ToUtf8(existing.content) : '# Journal\n\n';
+    const line = `- ${new Date().toISOString().slice(0, 10)} — ${message}\n`;
+    const body: Record<string, unknown> = {
+      message,
+      content: utf8ToBase64(previous + line),
+      branch,
+    };
+    if (existing) body.sha = existing.sha;
 
-  const result = await gh<{ commit: { sha: string } }>(
-    token,
-    `/repos/${owner}/${repo}/contents/${LOG_FILE}`,
-    { method: 'PUT', body },
-  );
-  if (!result) throw new GithubError(`${LOG_FILE} non ecrit`, 500);
-  return result.commit.sha;
+    try {
+      const result = await gh<{ commit: { sha: string } }>(
+        token,
+        `/repos/${owner}/${repo}/contents/${LOG_FILE}`,
+        { method: 'PUT', body },
+      );
+      if (!result) throw new GithubError(`${LOG_FILE} non ecrit`, 500);
+      return result.commit.sha;
+    } catch (error) {
+      if (!isStaleRef(error)) throw error;
+      await sleep(400 * (attempt + 1));
+    }
+  }
+
+  throw new GithubError('le repo a change pendant l envoi, reessaie', 409);
 }
 
 export async function pushCommit(
@@ -223,10 +280,19 @@ export async function pushCommit(
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
     if (error instanceof GithubError && error.status === 403) {
-      return { ok: false, message: `acces refuse : ${text}` };
+      return {
+        ok: false,
+        message: `acces refuse, le token ne peut pas ecrire ici (${text})`,
+      };
     }
     if (error instanceof GithubError && error.status === 401) {
       return { ok: false, message: 'token invalide ou expire' };
+    }
+    if (error instanceof GithubError && error.status === 404) {
+      return { ok: false, message: `repo ou branche introuvable (${text})` };
+    }
+    if (error instanceof GithubError && error.status === 409) {
+      return { ok: false, message: text };
     }
     return { ok: false, message: text };
   }

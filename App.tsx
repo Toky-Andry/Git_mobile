@@ -1,6 +1,6 @@
 import * as Clipboard from 'expo-clipboard';
 import { StatusBar as ExpoStatusBar } from 'expo-status-bar';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -12,7 +12,9 @@ import {
   ScrollView,
   StatusBar as RNStatusBar,
   StyleSheet,
+  type StyleProp,
   Text,
+  type ViewStyle,
   TextInput,
   View,
 } from 'react-native';
@@ -70,6 +72,37 @@ function Mark({ size = 44 }: { size?: number }) {
   );
 }
 
+/** Bouton avec un retour visuel immediat quand on le touche. */
+function Tap({
+  onPress,
+  style,
+  disabled,
+  hitSlop,
+  children,
+}: {
+  onPress?: () => void;
+  style?: StyleProp<ViewStyle>;
+  disabled?: boolean;
+  hitSlop?: number;
+  children: ReactNode;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      hitSlop={hitSlop}
+      accessibilityRole="button"
+      style={({ pressed }) => [
+        style,
+        pressed ? styles.pressed : null,
+        disabled ? styles.disabled : null,
+      ]}
+    >
+      {children}
+    </Pressable>
+  );
+}
+
 function LockScreen({
   error,
   busy,
@@ -86,7 +119,7 @@ function LockScreen({
       <Text style={styles.lockText}>
         {error ?? 'Deverrouille avec le code ou l empreinte du telephone.'}
       </Text>
-      <Pressable
+      <Tap
         style={[styles.button, styles.buttonCommit, styles.lockButton]}
         onPress={onUnlock}
         disabled={busy}
@@ -96,7 +129,7 @@ function LockScreen({
         ) : (
           <Text style={styles.buttonCommitText}>Deverrouiller</Text>
         )}
-      </Pressable>
+      </Tap>
     </View>
   );
 }
@@ -117,6 +150,24 @@ export default function App() {
   const [search, setSearch] = useState('');
   const [urlMode, setUrlMode] = useState(false);
   const [urlInput, setUrlInput] = useState('');
+
+  const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(
+    null,
+  );
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((text: string, ok: boolean) => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    setToast({ text, ok });
+    toastTimer.current = setTimeout(() => setToast(null), 3500);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    },
+    [],
+  );
 
   const [locked, setLocked] = useState(true);
   const [lockError, setLockError] = useState<string | null>(null);
@@ -257,8 +308,9 @@ export default function App() {
         },
       ]);
       setAddOpen(false);
+      showToast(`Ajoute : ${option.fullName}`, true);
     },
-    [repos, modeInput, persist],
+    [repos, modeInput, persist, showToast],
   );
 
   const onAddByUrl = useCallback(async () => {
@@ -295,24 +347,52 @@ export default function App() {
         Alert.alert('Token manquant', 'Ajoute un token GitHub.');
         return;
       }
+      if (pendingId !== null) return;
       setPendingId(repo.id);
-      const text = message.trim() || DEFAULT_MESSAGE;
-      const result = await pushCommit(token, repo, text);
-      const stamp = new Date().toLocaleString('fr-FR');
-      const next = repos.map((r) =>
-        r.id === repo.id
-          ? {
-              ...r,
-              lastStatus: `${result.ok ? 'OK' : 'Erreur'} - ${result.message}`,
-              lastPushAt: stamp,
-              lastUrl: result.commitUrl,
-            }
-          : r,
+      // On efface l ancien message pour voir tout de suite que l envoi part.
+      setRepos((current) =>
+        current.map((r) =>
+          r.id === repo.id
+            ? { ...r, lastStatus: undefined, lastUrl: undefined }
+            : r,
+        ),
       );
-      await persist(next);
-      setPendingId(null);
+      showToast('Envoi en cours...', true);
+      const text = message.trim() || DEFAULT_MESSAGE;
+      try {
+        const result = await pushCommit(token, repo, text);
+        const stamp = new Date().toLocaleString('fr-FR');
+        const next = repos.map((r) =>
+          r.id === repo.id
+            ? {
+                ...r,
+                lastStatus: `${result.ok ? 'OK' : 'Erreur'} - ${result.message}`,
+                lastPushAt: stamp,
+                lastUrl: result.commitUrl,
+              }
+            : r,
+        );
+        await persist(next);
+        if (!result.ok && result.message.includes('change pendant l envoi')) {
+          showToast('La branche a bouge. Touche encore Commit & Push.', false);
+        } else {
+          showToast(
+            result.ok
+              ? `Point vert fait : ${repo.owner}/${repo.repo}`
+              : `Echec : ${result.message}`,
+            result.ok,
+          );
+        }
+      } catch (error) {
+        showToast(
+          `Echec : ${error instanceof Error ? error.message : String(error)}`,
+          false,
+        );
+      } finally {
+        setPendingId(null);
+      }
     },
-    [token, message, repos, persist],
+    [token, message, repos, persist, pendingId, showToast],
   );
 
   const onRemove = useCallback(
@@ -414,17 +494,21 @@ export default function App() {
               secureTextEntry
             />
             <View style={styles.row}>
-              <Pressable
+              <Tap
                 style={[styles.button, styles.buttonPrimary]}
-                onPress={onSaveToken}
-                disabled={busy}
-              >
-                <Text style={styles.buttonText}>Enregistrer le token</Text>
-              </Pressable>
+                                  onPress={onSaveToken}
+                  disabled={busy}
+                >
+                  {busy ? (
+                    <ActivityIndicator color="#fff" size="small" />
+                  ) : (
+                    <Text style={styles.buttonText}>Enregistrer le token</Text>
+                  )}
+                </Tap>
               {token ? (
-                <Pressable style={styles.button} onPress={onForgetToken}>
+                <Tap style={styles.button} onPress={onForgetToken}>
                   <Text style={styles.buttonTextMuted}>Oublier</Text>
-                </Pressable>
+                </Tap>
               ) : null}
             </View>
           </View>
@@ -443,9 +527,9 @@ export default function App() {
 
           <View style={styles.sectionHeader}>
             <Text style={styles.sectionTitle}>Repos ({repos.length})</Text>
-            <Pressable style={styles.addButton} onPress={openAdd}>
+            <Tap style={styles.addButton} onPress={openAdd}>
               <Text style={styles.addButtonText}>+ Ajouter</Text>
-            </Pressable>
+            </Tap>
           </View>
 
           {repos.length === 0 ? (
@@ -463,15 +547,15 @@ export default function App() {
                 <Text style={styles.repoName} numberOfLines={1}>
                   {repo.owner}/{repo.repo}
                 </Text>
-                <Pressable onPress={() => onRemove(repo)} hitSlop={10}>
+                <Tap onPress={() => onRemove(repo)} hitSlop={10}>
                   <Text style={styles.remove}>Retirer</Text>
-                </Pressable>
+                </Tap>
               </View>
               <View style={styles.chipsRow}>
                 <View style={styles.metaChip}>
                   <Text style={styles.metaChipText}>{repo.branch}</Text>
                 </View>
-                <Pressable
+                <Tap
                   style={[styles.metaChip, styles.metaChipActive]}
                   onPress={() => onToggleMode(repo)}
                   hitSlop={6}
@@ -479,23 +563,26 @@ export default function App() {
                   <Text style={styles.metaChipText}>
                     {repo.mode === 'empty' ? 'commit vide' : 'ligne log.md'}
                   </Text>
-                </Pressable>
+                </Tap>
               </View>
 
-              <Pressable
+              <Tap
                 style={[styles.button, styles.buttonCommit]}
                 onPress={() => onPush(repo)}
                 disabled={pendingId !== null}
               >
                 {pendingId === repo.id ? (
-                  <ActivityIndicator color="#06210d" size="small" />
+                  <View style={styles.pendingRow}>
+                    <ActivityIndicator color="#06210d" size="small" />
+                    <Text style={styles.buttonCommitText}>Envoi...</Text>
+                  </View>
                 ) : (
                   <Text style={styles.buttonCommitText}>Commit & Push</Text>
                 )}
-              </Pressable>
+              </Tap>
 
-              {repo.lastStatus ? (
-                <Pressable
+              {repo.lastStatus && pendingId !== repo.id ? (
+                <Tap
                   onPress={() =>
                     repo.lastUrl ? onCopy(repo.lastUrl) : undefined
                   }
@@ -510,37 +597,49 @@ export default function App() {
                   >
                     {repo.lastStatus} · {repo.lastPushAt}
                   </Text>
-                </Pressable>
+                </Tap>
               ) : null}
             </View>
           ))}
         </ScrollView>
       </KeyboardAvoidingView>
 
+      {toast ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.toast,
+            toast.ok ? styles.toastOk : styles.toastError,
+          ]}
+        >
+          <Text style={styles.toastText}>{toast.text}</Text>
+        </View>
+      ) : null}
+
       <Modal visible={addOpen} animationType="slide" transparent>
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <View style={styles.modalHead}>
               <Text style={styles.sectionTitle}>Ajouter un repo</Text>
-              <Pressable onPress={() => setAddOpen(false)} hitSlop={10}>
+              <Tap onPress={() => setAddOpen(false)} hitSlop={10}>
                 <Text style={styles.remove}>Fermer</Text>
-              </Pressable>
+              </Tap>
             </View>
 
             <Text style={styles.label}>Type de commit</Text>
             <View style={styles.row}>
-              <Pressable
+              <Tap
                 style={[styles.chip, modeInput === 'empty' ? styles.chipActive : null]}
                 onPress={() => setModeInput('empty')}
               >
                 <Text style={styles.chipText}>Commit vide</Text>
-              </Pressable>
-              <Pressable
+              </Tap>
+              <Tap
                 style={[styles.chip, modeInput === 'log' ? styles.chipActive : null]}
                 onPress={() => setModeInput('log')}
               >
                 <Text style={styles.chipText}>Ligne dans log.md</Text>
-              </Pressable>
+              </Tap>
             </View>
 
             {urlMode ? (
@@ -556,16 +655,16 @@ export default function App() {
                   autoCorrect={false}
                 />
                 <View style={styles.row}>
-                  <Pressable
+                  <Tap
                     style={[styles.button, styles.buttonPrimary]}
                     onPress={onAddByUrl}
                     disabled={busy}
                   >
                     <Text style={styles.buttonText}>Ajouter</Text>
-                  </Pressable>
-                  <Pressable style={styles.button} onPress={() => setUrlMode(false)}>
+                  </Tap>
+                  <Tap style={styles.button} onPress={() => setUrlMode(false)}>
                     <Text style={styles.buttonTextMuted}>Liste</Text>
-                  </Pressable>
+                  </Tap>
                 </View>
               </View>
             ) : (
@@ -596,7 +695,7 @@ export default function App() {
                         option.fullName.toLowerCase(),
                     );
                     return (
-                      <Pressable
+                      <Tap
                         key={option.fullName}
                         style={[styles.option, added ? styles.optionAdded : null]}
                         onPress={() => addOption(option)}
@@ -610,13 +709,13 @@ export default function App() {
                             ? 'deja ajoute'
                             : `${option.isPrivate ? 'prive' : 'public'} · ${option.branch}`}
                         </Text>
-                      </Pressable>
+                      </Tap>
                     );
                   })}
                 </ScrollView>
-                <Pressable onPress={() => setUrlMode(true)} style={{ marginTop: 8 }}>
+                <Tap onPress={() => setUrlMode(true)} style={{ marginTop: 8 }}>
                   <Text style={styles.link}>Ajouter par URL</Text>
-                </Pressable>
+                </Tap>
               </>
             )}
           </View>
@@ -803,4 +902,24 @@ const styles = StyleSheet.create({
   lockTitle: { color: colors.text, fontSize: 22, fontWeight: '700' },
   lockText: { color: colors.muted, fontSize: 13, textAlign: 'center' },
   lockButton: { marginTop: 8, minWidth: 180 },
+  pressed: { opacity: 0.6 },
+  disabled: { opacity: 0.45 },
+  pendingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  toast: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    bottom: 24,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  toastOk: { backgroundColor: colors.greenDark, borderColor: colors.green },
+  toastError: { backgroundColor: '#4a1d1d', borderColor: colors.red },
+  toastText: { color: colors.text, fontSize: 13, fontWeight: '600' },
 });
